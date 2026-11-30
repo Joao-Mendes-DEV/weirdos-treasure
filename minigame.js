@@ -3,8 +3,9 @@
 const crypto = require("crypto");
 const { ANSWERS, VALID_GUESSES, normalizeWord } = require("./minigame-words");
 
-const COOLDOWN_HOURS = 20;
-const COOLDOWN_MS = COOLDOWN_HOURS * 60 * 60 * 1000;
+// Uma partida por dia: libera de novo à meia-noite de Brasília (UTC-3, sem horário de verão)
+const BRASILIA_OFFSET_MS = 3 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_ATTEMPTS = 6;
 const POINTS_BY_ATTEMPT = [180, 150, 120, 90, 60, 30];
 const CREDIT_MAX_ATTEMPTS = 5;
@@ -34,6 +35,11 @@ function evaluateGuess(guess, word) {
     }
 
     return result;
+}
+
+// Meia-noite (horário de Brasília) do dia em que `ms` cai, em milissegundos UTC
+function startOfBrasiliaDay(ms) {
+    return Math.floor((ms - BRASILIA_OFFSET_MS) / DAY_MS) * DAY_MS + BRASILIA_OFFSET_MS;
 }
 
 module.exports = function registerMinigame(app, deps) {
@@ -106,13 +112,12 @@ module.exports = function registerMinigame(app, deps) {
     function buildState(game) {
         const now = Date.now();
         const startedAt = game ? new Date(game.started_at).getTime() : 0;
-        const nextAvailable = game ? startedAt + COOLDOWN_MS : 0;
+        const nextAvailable = game ? startOfBrasiliaDay(startedAt) + DAY_MS : 0;
         const finished = game && game.status !== "playing";
 
         return {
             ok: true,
             serverTime: now,
-            cooldownHours: COOLDOWN_HOURS,
             pointsByAttempt: POINTS_BY_ATTEMPT,
             canPlay: !game || now >= nextAvailable,
             nextAvailableAt: game && now < nextAvailable ? new Date(nextAvailable).toISOString() : null,
@@ -247,8 +252,8 @@ module.exports = function registerMinigame(app, deps) {
                             <ul class="mg-points">${pointsList}<li><strong>Não acertou:</strong> 0 pontos</li></ul>
                             <h3>Regras</h3>
                             <ul>
-                                <li>Você pode jogar <strong>uma vez a cada ${COOLDOWN_HOURS} horas</strong>, contando a partir do clique em Iniciar.</li>
-                                <li><strong>Se sair da página durante a partida, você perde a chance</strong> e só joga de novo depois das ${COOLDOWN_HOURS} horas.</li>
+                                <li>Você pode jogar <strong>uma vez por dia</strong>. O jogo libera de novo <strong>todo dia à meia-noite</strong> (horário de Brasília).</li>
+                                <li><strong>Se sair da página durante a partida, você perde a chance</strong> e só joga de novo depois da meia-noite.</li>
                                 <li>Os pontos caem no seu saldo do canal (StreamElements) e podem ser usados para comprar tickets.</li>
                             </ul>
                         </section>
@@ -257,7 +262,7 @@ module.exports = function registerMinigame(app, deps) {
                     <div class="mg-modal" id="mgLeaveModal" hidden>
                         <div class="mg-modal-card" role="dialog" aria-modal="true" aria-labelledby="mgLeaveTitle">
                             <h2 id="mgLeaveTitle">Sair da partida?</h2>
-                            <p>Se você sair agora, <strong>perde a chance desta partida</strong> e só poderá jogar novamente depois de ${COOLDOWN_HOURS} horas.</p>
+                            <p>Se você sair agora, <strong>perde a chance desta partida</strong> e só poderá jogar novamente depois da meia-noite.</p>
                             <div class="mg-modal-actions">
                                 <button type="button" class="mg-start" id="mgStay">Continuar jogando</button>
                                 <button type="button" class="mg-leave" id="mgLeave">Sair mesmo assim</button>
@@ -296,16 +301,16 @@ module.exports = function registerMinigame(app, deps) {
         try {
             const word = await pickWord(twitchId);
 
-            const { error } = await supabase.rpc("start_daily_word_game", {
+            const { error } = await supabase.rpc("start_daily_word_game_since", {
                 p_twitch_id: twitchId,
                 p_word: word,
-                p_cooldown_hours: COOLDOWN_HOURS
+                p_since: new Date(startOfBrasiliaDay(Date.now())).toISOString()
             });
 
             if (error) {
                 if (String(error.message).includes("COOLDOWN")) {
                     const game = await loadLastGame(twitchId);
-                    return res.status(409).json({ ...buildState(game), ok: false, error: "Você já jogou. Aguarde o tempo acabar." });
+                    return res.status(409).json({ ...buildState(game), ok: false, error: "Você já jogou hoje. Volte depois da meia-noite."});
                 }
                 throw error;
             }
@@ -341,7 +346,8 @@ module.exports = function registerMinigame(app, deps) {
                 return res.status(409).json({ ...buildState(game), ok: false, error: "Nenhuma partida em andamento." });
             }
 
-            if (Date.now() - new Date(game.started_at).getTime() > COOLDOWN_MS) {
+            // Partida de um dia que já virou não vale mais
+            if (new Date(game.started_at).getTime() < startOfBrasiliaDay(Date.now())) {
                 await abandonPlayingGame(user.id);
                 return res.status(409).json({ ...buildState(await loadLastGame(user.id)), ok: false, error: "O tempo desta partida acabou." });
             }
@@ -399,3 +405,4 @@ module.exports = function registerMinigame(app, deps) {
 
 module.exports.evaluateGuess = evaluateGuess;
 module.exports.POINTS_BY_ATTEMPT = POINTS_BY_ATTEMPT;
+module.exports.startOfBrasiliaDay = startOfBrasiliaDay;

@@ -24,7 +24,7 @@ create table if not exists public.daily_word_games (
     credited_at      timestamptz
 );
 
--- Última partida de cada usuário (usada para o intervalo de 20 horas)
+-- Última partida de cada usuário (usada para saber se já jogou hoje)
 create index if not exists idx_daily_word_games_user_started
     on public.daily_word_games (twitch_id, started_at desc);
 
