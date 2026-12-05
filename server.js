@@ -2111,6 +2111,63 @@ async function getLiveStreamStatus() {
     return liveStreamPromise;
 }
 
+// Vigias de prazo: as tarefas automáticas (fim das inscrições do chat, prazo de
+// resposta do ganhador e agenda dos sorteios) não consultam mais o banco a cada
+// 1–2 segundos o tempo todo. Cada vigia pergunta ao banco qual é o próximo prazo
+// e só volta quando ele chega. Sem nada pendente, confere a cada 30 s (rede de
+// segurança), e qualquer ação do admin acorda todos na hora.
+const DEADLINE_WATCHER_IDLE_MS = 30000;
+const DEADLINE_WATCHER_RETRY_MS = 5000;
+const deadlineWatchers = [];
+
+function createDeadlineWatcher(name, findNextDeadline, runDue) {
+    const watcher = { nextCheckAt: 0, running: false, wokenWhileRunning: false };
+
+    watcher.wake = () => {
+        watcher.nextCheckAt = 0;
+        if (watcher.running) watcher.wokenWhileRunning = true;
+    };
+
+    watcher.tick = async () => {
+        if (watcher.running || Date.now() < watcher.nextCheckAt) return;
+        watcher.running = true;
+        watcher.wokenWhileRunning = false;
+
+        try {
+            let next = await findNextDeadline();
+
+            if (next !== null && next <= Date.now()) {
+                await runDue();
+                next = await findNextDeadline();
+            }
+
+            const fallback = Date.now() + DEADLINE_WATCHER_IDLE_MS;
+            watcher.nextCheckAt = next === null ? fallback : Math.min(next, fallback);
+        } catch (error) {
+            console.error(`Erro no vigia de prazos (${name}):`, error.message);
+            watcher.nextCheckAt = Date.now() + DEADLINE_WATCHER_RETRY_MS;
+        } finally {
+            if (watcher.wokenWhileRunning) watcher.nextCheckAt = 0;
+            watcher.running = false;
+        }
+    };
+
+    deadlineWatchers.push(watcher);
+    setInterval(() => { watcher.tick(); }, 1000);
+    return watcher;
+}
+
+function wakeDeadlineWatchers() {
+    for (const watcher of deadlineWatchers) watcher.wake();
+}
+
+// Sorteios, rodadas e prazos são criados/alterados pelo admin: acorda os vigias
+// assim que a ação termina, para o novo prazo ser respeitado no segundo exato.
+app.use("/admin", (req, res, next) => {
+    if (req.method === "POST") res.on("finish", wakeDeadlineWatchers);
+    next();
+});
+
 // Página inicial
 app.get("/", async (req, res) => {
     const now = new Date().toISOString();
@@ -9322,7 +9379,7 @@ async function handleChatGiveawayCommand(chatMessage) {
     }
 }
 
-// Encerra as inscrições do sorteio pelo chat no horário exato (o agendador geral roda a cada 15s)
+// Encerra as inscrições do sorteio pelo chat no horário exato (chamada pelo vigia de prazos)
 let chatGiveawayCloseRunning = false;
 
 async function closeExpiredChatGiveaways() {
@@ -9352,7 +9409,21 @@ async function closeExpiredChatGiveaways() {
     }
 }
 
-setInterval(closeExpiredChatGiveaways, 2000);
+async function nextChatGiveawayDeadline() {
+    const { data, error } = await supabase
+        .from("giveaways")
+        .select("ends_at")
+        .eq("kind", "chat")
+        .eq("status", "active")
+        .not("ends_at", "is", null)
+        .order("ends_at", { ascending: true })
+        .limit(1);
+
+    if (error) throw error;
+    return data?.length ? new Date(data[0].ends_at).getTime() : null;
+}
+
+createDeadlineWatcher("fim das inscrições do chat", nextChatGiveawayDeadline, closeExpiredChatGiveaways);
 
 async function connectTwitchChat(
     accessToken,
@@ -9901,18 +9972,52 @@ async function processGiveawaySchedule() {
 // Agendamento fora da função
 console.log("[AGENDA] Inicializando agendador...");
 
-processGiveawaySchedule();
+// Próximo evento da agenda: início de um rascunho ou fim de um sorteio aberto.
+async function nextGiveawayScheduleEvent() {
+    const { data, error } = await supabase
+        .from("giveaways")
+        .select("status, starts_at, ends_at")
+        .in("status", ["draft", "active"]);
 
-setInterval(() => {
-    processGiveawaySchedule();
-}, 15000);
+    if (error) throw error;
 
-// Verificar prazos de resposta a cada segundo
-setInterval(() => {
-    expirePendingDraws().catch(error => {
-        console.error("Erro no controle de prazos:", error);
-    });
-}, 1000);
+    const now = Date.now();
+    let next = null;
+    const consider = (value) => {
+        if (!value) return;
+        const ms = new Date(value).getTime();
+        if (next === null || ms < next) next = ms;
+    };
+
+    for (const giveaway of data || []) {
+        consider(giveaway.ends_at);
+        // Um rascunho só é ativado se ainda não terminou (mesma regra do agendador);
+        // sem isso, um rascunho vencido faria o vigia rodar a cada segundo.
+        if (giveaway.status === "draft" && giveaway.ends_at && new Date(giveaway.ends_at).getTime() > now) {
+            consider(giveaway.starts_at);
+        }
+    }
+
+    return next;
+}
+
+createDeadlineWatcher("agenda dos sorteios", nextGiveawayScheduleEvent, processGiveawaySchedule);
+
+// Prazo de resposta do ganhador de cada rodada
+async function nextPendingDrawDeadline() {
+    const { data, error } = await supabase
+        .from("giveaway_draws")
+        .select("response_deadline_at")
+        .eq("status", "awaiting_response")
+        .not("response_deadline_at", "is", null)
+        .order("response_deadline_at", { ascending: true })
+        .limit(1);
+
+    if (error) throw error;
+    return data?.length ? new Date(data[0].response_deadline_at).getTime() : null;
+}
+
+createDeadlineWatcher("prazo de resposta", nextPendingDrawDeadline, expirePendingDraws);
 
 // Regras dos sorteios e política de privacidade (página pública)
 app.get("/regras", async (req, res) => {
